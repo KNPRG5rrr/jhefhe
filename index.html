@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Чат с видеозвонками</title>
+<style>
+body{font-family:Arial; display:flex; justify-content:center; padding-top:20px; background:#f0f2f5;}
+#loginDiv,#chatDiv,#chatWindow{width:400px; background:white; padding:20px; border-radius:10px; box-shadow:0 4px 10px rgba(0,0,0,0.1);}
+#contacts{margin-bottom:10px;}
+#chat{border:1px solid #ccc; height:200px; overflow-y:scroll; padding:10px; margin-bottom:10px; border-radius:5px; background:#fafafa;}
+.message{margin:5px 0;}
+.message span{font-weight:bold; margin-right:5px;}
+button.delete{margin-left:5px; font-size:12px;}
+input,button{padding:5px;margin-bottom:5px;width:100%;}
+video{border:1px solid #ccc; margin:5px; border-radius:5px;}
+#videoContainer{display:flex; justify-content:space-between;}
+</style>
+</head>
+<body>
+
+<div id="loginDiv">
+<h2>Вход / Регистрация</h2>
+<input id="username" placeholder="Логин"><br>
+<input id="password" type="password" placeholder="Пароль"><br>
+<button onclick="register()">Регистрация</button>
+<button onclick="login()">Войти</button>
+<p id="loginMsg"></p>
+</div>
+
+<div id="chatDiv" style="display:none;">
+<h3>Контакты</h3>
+<div id="contacts"></div>
+<input id="newContact" placeholder="Добавить контакт"><br>
+<button onclick="addContact()">Добавить контакт</button>
+</div>
+
+<div id="chatWindow" style="display:none;">
+<h3 id="chatWith"></h3>
+<div id="chat"></div>
+<input id="msg" placeholder="Введите сообщение">
+<button onclick="sendMessage()">Отправить</button>
+<button onclick="startCall()">Позвонить</button>
+<button onclick="backContacts()">Назад к контактам</button>
+<div id="videoContainer">
+<video id="localVideo" autoplay muted style="width:180px; height:120px; display:none;"></video>
+<video id="remoteVideo" autoplay style="width:180px; height:120px; display:none;"></video>
+</div>
+</div>
+
+<script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+
+<script>
+// ====== ПОДКЛЮЧЕНИЕ К ТВОЕМУ СЕРВЕРУ ======
+const SERVER_URL = "https://c64b8f1b-caab-4249-9258-f0cb9ac11ecb-00-3tv4oshnskwz2.janeway.replit.dev";
+
+let socket = null;
+let currentUser = null;
+let currentChatUser = null;
+let localStream = null;
+let peerConnection = null;
+
+const config = { iceServers:[{urls:"stun:stun.l.google.com:19302"}] };
+
+// ===== Регистрация =====
+async function register(){
+    const username=document.getElementById('username').value.trim();
+    const password=document.getElementById('password').value.trim();
+    const res=await fetch(`${SERVER_URL}/register`,{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({username,password})
+    });
+    const data=await res.json();
+    document.getElementById('loginMsg').textContent = data.success ? 
+        "Регистрация успешна" : data.error;
+}
+
+// ===== Логин =====
+async function login(){
+    const username=document.getElementById('username').value.trim();
+    const password=document.getElementById('password').value.trim();
+
+    const res=await fetch(`${SERVER_URL}/login`,{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({username,password})
+    });
+
+    const data=await res.json();
+
+    if(data.success){
+        currentUser=username;
+        document.getElementById('loginDiv').style.display='none';
+        document.getElementById('chatDiv').style.display='block';
+        loadContacts();
+        initSocket();
+    } else {
+        document.getElementById('loginMsg').textContent=data.error;
+    }
+}
+
+// ===== Контакты =====
+async function loadContacts(){
+    const res = await fetch(`${SERVER_URL}/contacts/${currentUser}`);
+    const contacts = await res.json();
+
+    const div=document.getElementById('contacts');
+    div.innerHTML = contacts.map(c => 
+        `<p>${c} <button onclick="openChat('${c}')">Чат</button></p>`
+    ).join('');
+}
+
+async function addContact(){
+    const contact = document.getElementById('newContact').value.trim();
+    if(!contact) return alert("Введите имя");
+
+    const res = await fetch(`${SERVER_URL}/contacts/${currentUser}/add`,{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({contact})
+    });
+
+    const data = await res.json();
+    if(data.success){
+        document.getElementById('newContact').value='';
+        loadContacts();
+    } else alert(data.error);
+}
+
+// ===== Socket.IO =====
+function initSocket(){
+    socket = io(SERVER_URL);
+
+    socket.emit("setUser", currentUser);
+
+    socket.on("chat message", addMessage);
+    socket.on("delete message", id => {
+        const el=document.getElementById(id);
+        if(el) el.remove();
+    });
+
+    // ===== звонки =====
+
+    socket.on("call-user", async data => {
+        const key = data.key;
+        await prepareCall(key);
+
+        await peerConnection.setRemoteDescription(new RTCSessionDescription(data.offer));
+        const answer = await peerConnection.createAnswer();
+        await peerConnection.setLocalDescription(answer);
+
+        socket.emit("answer",{key,answer});
+    });
+
+    socket.on("answer", async data=>{
+        await peerConnection.setRemoteDescription(new RTCSessionDescription(data.answer));
+    });
+
+    socket.on("ice-candidate", async data=>{
+        if(peerConnection) await peerConnection.addIceCandidate(data.candidate);
+    });
+}
+
+// ===== Чат =====
+function openChat(user){
+    currentChatUser=user;
+    document.getElementById('chatDiv').style.display='none';
+    document.getElementById('chatWindow').style.display='block';
+    document.getElementById('chatWith').textContent="Чат с "+user;
+
+    document.getElementById('chat').innerHTML="";
+
+    socket.emit("joinRoom",[currentUser,user].sort().join("|"));
+}
+
+function addMessage(data){
+    const div=document.createElement('div');
+    div.classList.add('message');
+    div.id=data.id;
+    div.innerHTML=`<span>${data.user}:</span> ${data.msg}`;
+
+    if(data.user === currentUser){
+        const btn=document.createElement('button');
+        btn.textContent="Удалить";
+        btn.classList.add('delete');
+        btn.onclick=()=>socket.emit("delete message",data.id);
+        div.appendChild(btn);
+    }
+
+    document.getElementById('chat').appendChild(div);
+    document.getElementById('chat').scrollTop=999999;
+}
+
+function sendMessage(){
+    const msg=document.getElementById('msg').value.trim();
+    if(!msg) return;
+
+    socket.emit("chat message",{
+        user:currentUser,
+        msg,
+        to:currentChatUser
+    });
+
+    document.getElementById('msg').value='';
+}
+
+function backContacts(){
+    document.getElementById('chatWindow').style.display='none';
+    document.getElementById('chatDiv').style.display='block';
+}
+
+// ===== Видео звонок =====
+async function prepareCall(key){
+    peerConnection = new RTCPeerConnection(config);
+
+    localStream = await navigator.mediaDevices.getUserMedia({video:true,audio:true});
+    document.getElementById('localVideo').srcObject = localStream;
+    document.getElementById('localVideo').style.display='block';
+
+    localStream.getTracks().forEach(track => peerConnection.addTrack(track, localStream));
+
+    peerConnection.ontrack = e=>{
+        document.getElementById('remoteVideo').srcObject=e.streams[0];
+        document.getElementById('remoteVideo').style.display='block';
+    };
+
+    peerConnection.onicecandidate = e=>{
+        if(e.candidate) socket.emit("ice-candidate",{candidate:e.candidate,key});
+    };
+}
+
+async function startCall(){
+    const key=[currentUser,currentChatUser].sort().join("|");
+
+    await prepareCall(key);
+
+    const offer = await peerConnection.createOffer();
+    await peerConnection.setLocalDescription(offer);
+
+    socket.emit("call-user",{key,offer});
+}
+</script>
+</body>
+</html>
